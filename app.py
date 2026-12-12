@@ -1,53 +1,59 @@
 import asyncio
+from functools import reduce
 import pandas as pd
 import streamlit as st
 from scraper import comparar_precios
 
+PRODUCTOS = ("Frijol", "Huevo", "Leche", "Azucar", "Aceite")
+
+
+# --- FUNCIONES PURAS ---
+def calcular_fila(item: tuple[str, int], precios: dict) -> dict:
+    prod, cant = item
+    aurrera = precios[prod]["Bodega Aurrera"] * cant
+    soriana = precios[prod]["Soriana"] * cant
+    ganador = "Aurrera" if aurrera < soriana else ("Soriana" if soriana < aurrera else "Igual")
+    return {
+        "Producto": f"{prod} (x{cant})",
+        "Bodega Aurrera": aurrera,
+        "Soriana": soriana,
+        "Más barato": ganador,
+    }
+
+
+def sumar_totales(filas: tuple[dict, ...]) -> tuple[float, float]:
+    return reduce(
+        lambda acc, f: (acc[0] + f["Bodega Aurrera"], acc[1] + f["Soriana"]),
+        filas,
+        (0.0, 0.0),
+    )
+
+
+# --- INTERFAZ STREAMLIT ---
 st.set_page_config(page_title="Comparador de Supermercados", page_icon="🛒", layout="centered")
-
 st.title("🛒 Comparador de Precios")
-st.write("Selecciona las cantidades de tu despensa para ver dónde gastas menos.")
 
-PRODUCTOS = ["Frijol", "Huevo", "Leche", "Azucar", "Aceite"]
-
-# 1. Selector simple de cantidades
-cantidades = {}
 cols = st.columns(2)
-for i, prod in enumerate(PRODUCTOS):
-    with cols[i % 2]:
-        cantidades[prod] = st.number_input(prod, min_value=0, max_value=30, value=1, step=1)
+cantidades = {
+    prod: cols[i % 2].number_input(prod, min_value=0, max_value=30, value=1, step=1)
+    for i, prod in enumerate(PRODUCTOS)
+}
 
-# 2. Consulta concurrente y cálculo
 if st.button("Comparar precios", type="primary", use_container_width=True):
-    lista = [p for p, cant in cantidades.items() if cant > 0]
+    seleccion = tuple(filter(lambda x: x[1] > 0, cantidades.items()))
 
-    if not lista:
+    if not seleccion:
         st.warning("Agrega al menos 1 producto.")
         st.stop()
 
+    productos_activos = tuple(map(lambda x: x[0], seleccion))
+
     with st.spinner("Consultando tiendas..."):
-        precios, segundos = asyncio.run(comparar_precios(lista))
+        precios, segundos = asyncio.run(comparar_precios(productos_activos))
 
-    filas = []
-    total_aurrera = 0.0
-    total_soriana = 0.0
+    filas = tuple(map(lambda item: calcular_fila(item, precios), seleccion))
+    total_aurrera, total_soriana = sumar_totales(filas)
 
-    for prod in lista:
-        cant = cantidades[prod]
-        sub_aurrera = precios[prod]["Bodega Aurrera"] * cant
-        sub_soriana = precios[prod]["Soriana"] * cant
-        total_aurrera += sub_aurrera
-        total_soriana += sub_soriana
-
-        mas_barato = "Aurrera" if sub_aurrera < sub_soriana else ("Soriana" if sub_soriana < sub_aurrera else "Igual")
-        filas.append({
-            "Producto": f"{prod} (x{cant})",
-            "Bodega Aurrera": f"${sub_aurrera:.2f}",
-            "Soriana": f"${sub_soriana:.2f}",
-            "Más barato": mas_barato,
-        })
-
-    # 3. Resultados
     ahorro = abs(total_aurrera - total_soriana)
     ganador = "Bodega Aurrera" if total_aurrera < total_soriana else ("Soriana" if total_soriana < total_aurrera else "Empate")
 
@@ -57,4 +63,5 @@ if st.button("Comparar precios", type="primary", use_container_width=True):
     c1.metric("Total Bodega Aurrera", f"${total_aurrera:.2f}")
     c2.metric("Total Soriana", f"${total_soriana:.2f}")
 
-    st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
+    tabla = pd.DataFrame(filas).style.format({"Bodega Aurrera": "${:.2f}", "Soriana": "${:.2f}"})
+    st.dataframe(tabla, use_container_width=True, hide_index=True)

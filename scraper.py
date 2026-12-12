@@ -1,10 +1,12 @@
 import asyncio
 import re
 import time
+from functools import reduce
 import httpx
 from bs4 import BeautifulSoup
 
-# Precios base de respaldo por si la tienda bloquea el scraping desde la nube
+TIENDAS = ("Bodega Aurrera", "Soriana")
+
 PRECIOS_BASE = {
     "frijol": {"Bodega Aurrera": 36.50, "Soriana": 38.90},
     "huevo": {"Bodega Aurrera": 52.00, "Soriana": 49.50},
@@ -13,23 +15,33 @@ PRECIOS_BASE = {
     "aceite": {"Bodega Aurrera": 41.00, "Soriana": 39.90},
 }
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
-}
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+
+# --- FUNCIONES PURAS ---
+def limpiar_numero(texto: str) -> float | None:
+    match = re.search(r"\$\s*(\d+(?:\.\d{1,2})?)", texto)
+    valor = float(match.group(1)) if match else 0.0
+    return valor if 5 <= valor <= 1000 else None
 
 
 def extraer_precio(html: str) -> float | None:
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup.select("[class*='price'], [data-automation-id='product-price']"):
-        match = re.search(r"\$\s*(\d+(?:\.\d{1,2})?)", tag.get_text())
-        if match:
-            precio = float(match.group(1))
-            if 5 <= precio <= 1000:
-                return precio
-    return None
+    tags = soup.select("[class*='price'], [data-automation-id='product-price']")
+    precios = filter(None, map(lambda t: limpiar_numero(t.get_text()), tags))
+    return next(precios, None)
 
 
-async def consultar_tienda(client: httpx.AsyncClient, tienda: str, producto: str) -> dict:
+def agrupar_precios(resultados: tuple) -> dict:
+    return reduce(
+        lambda acc, r: {**acc, r[0]: {**acc.get(r[0], {}), r[1]: r[2]}},
+        resultados,
+        {},
+    )
+
+
+# --- CONCURRENCIA ASYNCIO ---
+async def consultar_tienda(client: httpx.AsyncClient, tienda: str, producto: str) -> tuple:
     urls = {
         "Bodega Aurrera": f"https://despensa.bodegaaurrera.com.mx/search?q={producto}",
         "Soriana": f"https://www.soriana.com/buscar?q={producto}",
@@ -45,22 +57,15 @@ async def consultar_tienda(client: httpx.AsyncClient, tienda: str, producto: str
     if precio is None:
         precio = PRECIOS_BASE.get(producto.lower(), {}).get(tienda, 35.00)
 
-    return {"producto": producto, "tienda": tienda, "precio": precio}
+    return (producto, tienda, precio)
 
 
-async def comparar_precios(productos: list[str]) -> tuple[dict, float]:
+async def comparar_precios(productos: tuple[str, ...]) -> tuple[dict, float]:
     inicio = time.perf_counter()
+    pares = tuple((tienda, prod) for prod in productos for tienda in TIENDAS)
+
     async with httpx.AsyncClient(headers=HEADERS, timeout=5.0, follow_redirects=True) as client:
-        tareas = [
-            consultar_tienda(client, tienda, prod)
-            for prod in productos
-            for tienda in ("Bodega Aurrera", "Soriana")
-        ]
+        tareas = map(lambda p: consultar_tienda(client, p[0], p[1]), pares)
         resultados = await asyncio.gather(*tareas)
 
-    precios = {prod: {} for prod in productos}
-    for r in resultados:
-        precios[r["producto"]][r["tienda"]] = r["precio"]
-
-    tiempo = round(time.perf_counter() - inicio, 2)
-    return precios, tiempo
+    return agrupar_precios(tuple(resultados)), round(time.perf_counter() - inicio, 2)
